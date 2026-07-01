@@ -1,0 +1,4 @@
+PyQt5==5.12.3
+PyQt5-sip==4.19.18
+keyboard==0.13.5
+pyinstaller==5.13.2
