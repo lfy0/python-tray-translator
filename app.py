@@ -63,6 +63,7 @@ I18N = {
         "prompt_template": "Prompt Template",
         "prompt_help": "Prompt placeholders: %%text%% = text to translate, %%from%% = source language, %%to%% = target language.",
         "auto_copy": "Auto copy translation result",
+        "start_at_login": "Start at login",
         "language": "Language",
         "cancel": "Cancel",
         "save": "Save",
@@ -78,6 +79,7 @@ I18N = {
         "clear_history": "Clear history",
         "drag_tip": "Drag here to move the window",
         "settings_saved": "Settings saved",
+        "startup_failed": "Failed to update start-at-login setting",
         "input_cleared": "Input cleared",
         "enter_text": "Please enter Chinese or English",
         "translating": "Translating...",
@@ -103,6 +105,7 @@ I18N = {
         "prompt_template": "提示词模板",
         "prompt_help": "提示词占位符：%%text%% = 需要翻译的内容，%%from%% = 源语言，%%to%% = 目标语言。",
         "auto_copy": "翻译完成后自动复制结果",
+        "start_at_login": "开机自动启动",
         "language": "界面语言",
         "cancel": "取消",
         "save": "保存",
@@ -118,6 +121,7 @@ I18N = {
         "clear_history": "清空历史",
         "drag_tip": "按住这里拖动窗口",
         "settings_saved": "设置已保存",
+        "startup_failed": "开机自启动设置更新失败",
         "input_cleared": "输入已清空",
         "enter_text": "请输入中文或英文",
         "translating": "正在翻译...",
@@ -154,6 +158,68 @@ def app_data_dir():
     return path
 
 
+def app_launch_command():
+    if getattr(sys, "frozen", False):
+        return '"{0}"'.format(sys.executable)
+    script_path = os.path.abspath(__file__)
+    return '"{0}" "{1}"'.format(sys.executable, script_path)
+
+
+def set_start_at_login(enabled):
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+                if enabled:
+                    winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, app_launch_command())
+                else:
+                    try:
+                        winreg.DeleteValue(key, APP_NAME)
+                    except FileNotFoundError:
+                        pass
+            return True
+        except Exception:
+            traceback.print_exc()
+            return False
+
+    if sys.platform == "darwin":
+        try:
+            launch_agents = os.path.expanduser("~/Library/LaunchAgents")
+            if not os.path.isdir(launch_agents):
+                os.makedirs(launch_agents)
+            plist_path = os.path.join(launch_agents, "com.pythontraytranslator.app.plist")
+            if enabled:
+                program_args = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+                args_xml = "\n".join(["        <string>{0}</string>".format(arg) for arg in program_args])
+                content = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.pythontraytranslator.app</string>
+    <key>ProgramArguments</key>
+    <array>
+{0}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+""".format(args_xml)
+                with open(plist_path, "w", encoding="utf-8") as f:
+                    f.write(content)
+            elif os.path.exists(plist_path):
+                os.remove(plist_path)
+            return True
+        except Exception:
+            traceback.print_exc()
+            return False
+
+    return False
+
+
 def make_tray_icon():
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.transparent)
@@ -186,6 +252,7 @@ class SettingsStore(object):
             "window_y": None,
             "language": "en",
             "auto_copy": False,
+            "start_at_login": False,
             "global_shortcut": "ctrl+alt+t",
         }
         if not os.path.exists(self.path):
@@ -430,6 +497,8 @@ class SettingsDialog(QDialog):
         self.model.setPlaceholderText("MiniMax-M2.7-highspeed")
         self.auto_copy = QCheckBox(tr(self.settings, "auto_copy"))
         self.auto_copy.setChecked(bool(self.settings.get("auto_copy")))
+        self.start_at_login = QCheckBox(tr(self.settings, "start_at_login"))
+        self.start_at_login.setChecked(bool(self.settings.get("start_at_login")))
         self.language = QComboBox()
         self.language.addItem("English", "en")
         self.language.addItem("中文", "zh")
@@ -455,6 +524,7 @@ class SettingsDialog(QDialog):
         form.addWidget(prompt_help)
         form.addWidget(self.prompt_template)
         form.addWidget(self.auto_copy)
+        form.addWidget(self.start_at_login)
 
         buttons = QHBoxLayout()
         cancel = QPushButton(tr(self.settings, "cancel"))
@@ -477,6 +547,7 @@ class SettingsDialog(QDialog):
         self.settings["prompt_template"] = self.prompt_template.toPlainText().strip() or DEFAULT_PROMPT_TEMPLATE
         self.settings["language"] = self.language.currentData() or "en"
         self.settings["auto_copy"] = self.auto_copy.isChecked()
+        self.settings["start_at_login"] = self.start_at_login.isChecked()
         return self.settings
 
 
@@ -597,12 +668,23 @@ class TranslatorWindow(QWidget):
         self.move(max(0, x), max(0, y))
 
     def focusOutEvent(self, event):
-        QTimer.singleShot(180, self._hide_if_inactive)
+        self.request_hide_if_unfocused()
         super(TranslatorWindow, self).focusOutEvent(event)
 
-    def _hide_if_inactive(self):
+    def request_hide_if_unfocused(self, delay=180):
+        QTimer.singleShot(delay, self.hide_if_unfocused)
+
+    def hide_if_unfocused(self):
+        if not self.isVisible():
+            return
+        if QApplication.activeModalWidget() is not None:
+            return
+        if QApplication.activePopupWidget() is not None:
+            return
+
         active = QApplication.activeWindow()
-        if active == self:
+        app_is_active = QApplication.applicationState() == Qt.ApplicationActive
+        if app_is_active and active == self:
             return
         if isinstance(active, QDialog):
             return
@@ -661,10 +743,18 @@ class TranslatorWindow(QWidget):
     def open_settings(self):
         dialog = SettingsDialog(self.settings, self)
         if dialog.exec_() == QDialog.Accepted:
-            self.settings = dialog.values()
+            new_settings = dialog.values()
+            start_at_login_enabled = bool(new_settings.get("start_at_login"))
+            startup_synced = set_start_at_login(start_at_login_enabled)
+            if not startup_synced:
+                new_settings["start_at_login"] = False
+            self.settings = new_settings
             self.settings_store.save(self.settings)
             self.apply_language()
-            self.status.setText(tr(self.settings, "settings_saved"))
+            if startup_synced or not start_at_login_enabled:
+                self.status.setText(tr(self.settings, "settings_saved"))
+            else:
+                self.status.setText(tr(self.settings, "startup_failed"))
             self.signals.settings_changed.emit()
 
     def translate(self):
@@ -753,8 +843,11 @@ class TrayTranslatorApp(object):
         self.window = TranslatorWindow(self.settings_store, self.history_store, self.signals)
         self.signals.toggle_requested.connect(self.toggle_window)
         self.signals.settings_changed.connect(self.apply_language)
+        self.app.applicationStateChanged.connect(self.on_application_state_changed)
+        self.app.focusChanged.connect(self.on_focus_changed)
         self.tray = None
         self.tray = self._create_tray()
+        self.sync_startup_setting()
         self._register_shortcut()
 
         QTimer.singleShot(300, self.show_first_window)
@@ -794,9 +887,22 @@ class TrayTranslatorApp(object):
             self.settings_action.setText(tr(settings, "settings"))
             self.quit_action.setText(tr(settings, "quit"))
 
+    def sync_startup_setting(self):
+        settings = self.settings_store.load()
+        if settings.get("start_at_login"):
+            set_start_at_login(True)
+
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             self.toggle_window()
+
+    def on_application_state_changed(self, state):
+        if state != Qt.ApplicationActive:
+            self.window.request_hide_if_unfocused(220)
+
+    def on_focus_changed(self, old, now):
+        if now is None:
+            self.window.request_hide_if_unfocused(220)
 
     def _register_shortcut(self):
         try:
